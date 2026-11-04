@@ -698,10 +698,37 @@ class TerminalViewState extends State<TerminalView> {
     }
     final key = mappedKey ?? TerminalKey.none;
 
+    // On macOS the native text client delivers printable characters without
+    // their hardware modifiers. In Kitty keyboard mode the key encoder needs
+    // those modifiers to distinguish "A" from "a": passing the committed
+    // text alone would report both as an unshifted keyA (CSI 97u).
+    // Restrict this to mapped keys in Kitty mode so IME commits and legacy
+    // plain-text input keep their existing behavior.
+    final keyboard = HardwareKeyboard.instance;
+    final macKittyKey = defaultTargetPlatform == TargetPlatform.macOS &&
+        widget.terminal.kittyKeyboardMode != 0 &&
+        mappedKey != null;
+    final capsLock = macKittyKey &&
+        keyboard.lockModesEnabled.contains(KeyboardLockMode.capsLock);
+    final shift = macKittyKey &&
+        (keyboard.isShiftPressed ||
+            // The native commit may arrive after Shift was released. An
+            // uppercase ASCII letter still needs the shifted key encoding
+            // unless Caps Lock accounts for the uppercase character.
+            (!capsLock &&
+                text.length == 1 &&
+                text.codeUnitAt(0) >= 0x41 &&
+                text.codeUnitAt(0) <= 0x5a));
+
     // On mobile platforms there is no guarantee that virtual keyboard will
     // generate hardware key events. So we need first try to send the key
     // as a hardware key event. If it fails, then we send it as a text input.
-    final consumed = widget.terminal.keyInput(key, text: text);
+    final consumed = widget.terminal.keyInput(
+      key,
+      shift: shift,
+      capsLock: capsLock,
+      text: text,
+    );
     traceTerminalInput('insertConsumed=$consumed key=$key');
 
     if (!consumed) {

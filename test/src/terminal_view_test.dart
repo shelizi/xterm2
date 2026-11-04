@@ -2171,6 +2171,124 @@ void main() {
       expect(terminalOutput, ['\t']);
     });
 
+    testWidgets('macOS committed uppercase letters preserve their case', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final output = <String>[];
+        final terminal = Terminal(
+          onOutput: output.add,
+          platform: TerminalTargetPlatform.macos,
+        );
+        await tester.pumpWidget(MaterialApp(
+          home: TerminalView(terminal, autofocus: true),
+        ));
+        await tester.tap(find.byType(TerminalView));
+        await tester.pump();
+
+        // macOS sends native committed characters for both Shift and Caps
+        // Lock, without passing their hardware modifier flags to onInsert.
+        binding.testTextInput.enterText('A');
+        await binding.idle();
+        binding.testTextInput.enterText('Z');
+        await binding.idle();
+        binding.testTextInput.enterText('a');
+        await binding.idle();
+
+        expect(output, <String>['A', 'Z', 'a']);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('macOS Kitty mode keeps Shift when committing uppercase', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final output = <String>[];
+        final terminal = Terminal(
+          onOutput: output.add,
+          platform: TerminalTargetPlatform.macos,
+        )..write('\x1b[=8u'); // Kitty report-all-keys mode.
+        await tester.pumpWidget(MaterialApp(
+          home: TerminalView(terminal, autofocus: true),
+        ));
+        await tester.tap(find.byType(TerminalView));
+        await tester.pump();
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        output.clear(); // The Shift key's own Kitty event is independent.
+        binding.testTextInput.enterText('A');
+        await binding.idle();
+
+        expect(output, <String>['\x1b[97;2u']);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('macOS Kitty mode keeps Caps Lock with native text', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final output = <String>[];
+        final terminal = Terminal(
+          onOutput: output.add,
+          platform: TerminalTargetPlatform.macos,
+        )..write('\x1b[=8u');
+        await tester.pumpWidget(MaterialApp(
+          home: TerminalView(terminal, autofocus: true),
+        ));
+        await tester.tap(find.byType(TerminalView));
+        await tester.pump();
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.capsLock);
+        output.clear();
+        binding.testTextInput.enterText('A');
+        await binding.idle();
+
+        expect(output, <String>['\x1b[97;65u']);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.capsLock);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('macOS Kitty mode keeps late uppercase commit', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final output = <String>[];
+        final terminal = Terminal(
+          onOutput: output.add,
+          platform: TerminalTargetPlatform.macos,
+        )..write('\x1b[=8u');
+        await tester.pumpWidget(MaterialApp(
+          home: TerminalView(terminal, autofocus: true),
+        ));
+        await tester.tap(find.byType(TerminalView));
+        await tester.pump();
+
+        // TextInput updates can arrive after the physical Shift key-up.
+        binding.testTextInput.enterText('Z');
+        await binding.idle();
+        binding.testTextInput.enterText('a');
+        await binding.idle();
+
+        expect(output, <String>['\x1b[122;2u', '\x1b[97u']);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
     testWidgets('macOS Latin typing uses text input and keeps Ctrl shortcuts', (
       tester,
     ) async {
