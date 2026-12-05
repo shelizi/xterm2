@@ -154,7 +154,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     _suppressEnterTimer?.cancel();
     _macShortcutEchoTimer?.cancel();
     widget.focusNode.removeListener(_onFocusChange);
-    _closeInputConnectionIfNeeded();
+    _closeInputConnectionIfNeeded(notifyComposing: false);
     super.dispose();
   }
 
@@ -179,9 +179,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   }
 
   void closeKeyboard() {
-    if (hasInputConnection) {
-      _connection?.close();
-    }
+    _closeInputConnectionIfNeeded();
   }
 
   void setEditingState(TextEditingValue value) {
@@ -333,6 +331,10 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       if (viewId == null) {
         throw Exception('Cannot open input connection without a valid viewId.');
       }
+      // A new platform client starts with an empty composition/buffer. Keep
+      // the local state in sync before attaching, including after a native
+      // disconnect or an interrupted IME composition.
+      _resetLocalInputState();
       final config = TextInputConfiguration(
         viewId: viewId,
         inputType: widget.inputType,
@@ -355,14 +357,14 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     }
   }
 
-  void _closeInputConnectionIfNeeded() {
-    _clearMacShortcutTextEcho();
+  void _closeInputConnectionIfNeeded({
+    bool notifyComposing = true,
+    bool platformAlreadyClosed = false,
+  }) {
     traceTerminalInput(
       'close attached=$_attachedViewId has=$hasInputConnection editing="${_currentEditingState.text}"',
     );
-    _suppressEnterTimer?.cancel();
-    _suppressEnterTimer = null;
-    if (_connection != null && _connection!.attached) {
+    if (!platformAlreadyClosed && hasInputConnection) {
       final viewId = _attachedViewId;
       if (viewId != null && _attachedOwners[viewId] == this) {
         _connection!.close();
@@ -378,6 +380,27 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       _attachedOwners.remove(_attachedViewId);
     }
     _attachedViewId = null;
+    _connection = null;
+    _resetLocalInputState(notifyComposing: notifyComposing);
+  }
+
+  void _resetLocalInputState({bool notifyComposing = true}) {
+    final wasComposing = !_currentEditingState.composing.isCollapsed;
+    _currentEditingState = _initEditingState;
+    _clearMacShortcutTextEcho();
+    _suppressEnterTimer?.cancel();
+    _suppressEnterTimer = null;
+    if (!wasComposing || !notifyComposing) return;
+
+    // Closing a client can happen during widget updates or disposal. Defer
+    // the parent overlay update until it is safe, and do not clear a new
+    // composition that started in the meantime.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _currentEditingState.composing.isCollapsed) {
+        widget.onComposing(null);
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   TextEditingValue get _initEditingState => widget.deleteDetection
@@ -510,7 +533,9 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
   @override
   void connectionClosed() {
-    // print('connectionClosed');
+    // The framework owns the native close; only release our local ownership
+    // and reset state. Do not send a second platform clearClient.
+    _closeInputConnectionIfNeeded(platformAlreadyClosed: true);
   }
 
   @override
