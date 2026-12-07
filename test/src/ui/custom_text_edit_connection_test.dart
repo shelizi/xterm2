@@ -56,9 +56,12 @@ void main() {
       }
       expect(output.join(), '한글 ');
       expect(state.currentTextEditingValue!.text, '한글 ');
-      expect(tester.testTextInput.log.where(
-        (call) => call.method == 'TextInput.setEditingState',
-      ), isEmpty, reason: 'Desktop IME updates must not clear native text');
+      expect(
+          tester.testTextInput.log.where(
+            (call) => call.method == 'TextInput.setEditingState',
+          ),
+          isEmpty,
+          reason: 'Desktop IME updates must not clear native text');
       await tester.pump(const Duration(milliseconds: 60));
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
@@ -168,9 +171,13 @@ void main() {
           tester.state<CustomTextEditState>(find.byType(CustomTextEdit));
       expect(state.hasInputConnection, isTrue);
       await _key(tester, LogicalKeyboardKey.keyA, 'a');
+      // Upstream now leaves ordinary desktop printable keys to TextInput.
+      expect(output, isEmpty);
+      tester.testTextInput.enterText('a');
+      await tester.pump();
       expect(output.join(), 'a');
 
-      await _compose(tester, 'ㄋ');
+      await _compose(tester, 'aㄋ', committedPrefixLength: 1);
       await _key(tester, LogicalKeyboardKey.keyN, 'n');
       expect(output.join(), 'a', reason: 'Active IME still owns its keys');
 
@@ -182,15 +189,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(state.hasInputConnection, isTrue);
       await _key(tester, LogicalKeyboardKey.keyB, 'b');
+      expect(output.join(), 'a');
+      tester.testTextInput.enterText('b');
+      await tester.pump();
       expect(output.join(), 'ab');
 
       // A new Chinese composition must still commit once, without Enter.
-      await _compose(tester, '你');
+      await _compose(tester, 'b你', committedPrefixLength: 1);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       expect(output.join(), 'ab');
       tester.testTextInput.updateEditingValue(const TextEditingValue(
-        text: '你',
-        selection: TextSelection.collapsed(offset: 1),
+        text: 'b你',
+        selection: TextSelection.collapsed(offset: 2),
       ));
       await tester.pump();
       expect(output.join(), 'ab你');
@@ -294,11 +304,14 @@ void main() {
       state.requestKeyboard();
       expect(state.hasInputConnection, isTrue);
       await _key(tester, LogicalKeyboardKey.keyX, 'x');
+      expect(output, isEmpty);
+      tester.testTextInput.enterText('x');
+      await tester.pump();
       expect(output.join(), 'x');
-      await _compose(tester, '好');
+      await _compose(tester, 'x好', committedPrefixLength: 1);
       tester.testTextInput.updateEditingValue(const TextEditingValue(
-        text: '好',
-        selection: TextSelection.collapsed(offset: 1),
+        text: 'x好',
+        selection: TextSelection.collapsed(offset: 2),
       ));
       await tester.pump();
       expect(output.join(), 'x好');
@@ -311,11 +324,12 @@ void main() {
   });
 }
 
-Future<void> _compose(WidgetTester tester, String text) async {
+Future<void> _compose(WidgetTester tester, String text,
+    {int committedPrefixLength = 0}) async {
   tester.testTextInput.updateEditingValue(TextEditingValue(
     text: text,
     selection: TextSelection.collapsed(offset: text.length),
-    composing: TextRange(start: 0, end: text.length),
+    composing: TextRange(start: committedPrefixLength, end: text.length),
   ));
   await tester.pump();
 }

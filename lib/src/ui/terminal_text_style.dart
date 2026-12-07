@@ -1,3 +1,6 @@
+import 'dart:math' show max;
+import 'dart:ui' show ParagraphBuilder, ParagraphConstraints;
+
 import 'package:flutter/widgets.dart';
 
 const _kDefaultFontSize = 13.0;
@@ -49,7 +52,12 @@ class TerminalStyle {
     this.fontFamilyFallback = _kDefaultFontFamilyFallback,
     this.drawBoldTextWithBrightColors = true,
     this.fontWeight,
-  });
+    this.boxDrawingWeight,
+  }) : assert(
+          boxDrawingWeight == null ||
+              (boxDrawingWeight > 0 && boxDrawingWeight < double.infinity),
+          'boxDrawingWeight must be a positive, finite number',
+        );
 
   factory TerminalStyle.fromTextStyle(TextStyle textStyle) {
     return TerminalStyle(
@@ -76,6 +84,19 @@ class TerminalStyle {
   final bool drawBoldTextWithBrightColors;
 
   final int? fontWeight;
+
+  /// The width of a light box-drawing line, such as `─` or `│`, as a
+  /// fraction of [fontSize], scaled with the text as its glyphs are, and
+  /// rounded to whole physical pixels, at least one, so that a line is as
+  /// thick wherever it falls. Heavy lines are twice as wide, and double
+  /// lines are two light lines a light line apart.
+  ///
+  /// Set it to the font's own stroke, its light horizontal line's height
+  /// over its units per em, to draw the lines as thin as the font would
+  /// while keeping them whole from cell to cell. When null, the lines are
+  /// 12% of the cell's width, at least one pixel, plus the overlap that
+  /// joins neighbouring cells.
+  final double? boxDrawingWeight;
 
   TextStyle toTextStyle({
     Color? color,
@@ -125,6 +146,33 @@ class TerminalStyle {
     );
   }
 
+  /// The size of one cell of a terminal drawn in this style: the widest
+  /// and tallest of the printable ASCII characters at [textScaler]. The
+  /// terminal lays out its grid with it, so it also tells how many columns
+  /// and rows a view would hold at another font size.
+  Size measureCellSize({TextScaler textScaler = TextScaler.noScaling}) {
+    final textStyle = toTextStyle();
+    final paragraphStyle = textStyle.getParagraphStyle();
+    final textStyleRun = textStyle.getTextStyle(textScaler: textScaler);
+
+    var width = 0.0;
+    var height = 0.0;
+    for (var codePoint = 0x21; codePoint <= 0x7e; codePoint++) {
+      final builder = ParagraphBuilder(paragraphStyle);
+      builder.pushStyle(textStyleRun);
+      builder.addText(String.fromCharCode(codePoint));
+
+      final paragraph = builder.build();
+      paragraph.layout(const ParagraphConstraints(width: double.infinity));
+
+      width = max(width, paragraph.maxIntrinsicWidth);
+      height = max(height, paragraph.height);
+      paragraph.dispose();
+    }
+
+    return Size(width, height);
+  }
+
   TerminalStyle copyWith({
     double? fontSize,
     double? height,
@@ -132,10 +180,12 @@ class TerminalStyle {
     List<String>? fontFamilyFallback,
     bool? drawBoldTextWithBrightColors,
     int? fontWeight,
+    double? boxDrawingWeight,
   }) {
     return TerminalStyle(
       fontSize: fontSize ?? this.fontSize,
       fontWeight: fontWeight ?? this.fontWeight,
+      boxDrawingWeight: boxDrawingWeight ?? this.boxDrawingWeight,
       height: height ?? this.height,
       fontFamily: fontFamily ?? this.fontFamily,
       fontFamilyFallback: fontFamilyFallback ?? this.fontFamilyFallback,
@@ -149,6 +199,7 @@ class TerminalStyle {
     if (identical(this, other)) return true;
     if (other is! TerminalStyle) return false;
     if (fontWeight != other.fontWeight ||
+        boxDrawingWeight != other.boxDrawingWeight ||
         fontSize != other.fontSize ||
         height != other.height ||
         fontFamily != other.fontFamily ||
@@ -172,5 +223,6 @@ class TerminalStyle {
         drawBoldTextWithBrightColors,
         Object.hashAll(fontFamilyFallback),
         fontWeight,
+        boxDrawingWeight,
       );
 }

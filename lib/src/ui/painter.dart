@@ -1,5 +1,4 @@
 import 'dart:math' show max, min;
-import 'dart:ui';
 import 'package:flutter/painting.dart';
 
 import 'package:xterm2/src/ui/palette_builder.dart';
@@ -45,6 +44,7 @@ class TerminalPainter {
     required TerminalTheme theme,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
+    this.cellForegroundFilter,
     int paragraphCacheSize = _defaultParagraphCacheSize,
   })  : _textStyle = textStyle,
         _theme = theme,
@@ -118,28 +118,32 @@ class TerminalPainter {
     _paragraphCache.clear();
   }
 
-  Size _measureCharSize() {
-    final textStyle = _textStyle.toTextStyle();
-    final paragraphStyle = textStyle.getParagraphStyle();
-    final textStyleRun = textStyle.getTextStyle(textScaler: _textScaler);
-
-    var width = 0.0;
-    var height = 0.0;
-    for (var codePoint = 0x21; codePoint <= 0x7e; codePoint++) {
-      final builder = ParagraphBuilder(paragraphStyle);
-      builder.pushStyle(textStyleRun);
-      builder.addText(String.fromCharCode(codePoint));
-
-      final paragraph = builder.build();
-      paragraph.layout(ParagraphConstraints(width: double.infinity));
-
-      width = max(width, paragraph.maxIntrinsicWidth);
-      height = max(height, paragraph.height);
-      paragraph.dispose();
-    }
-
-    return Size(width, height);
+  /// How many physical pixels a logical pixel takes where the terminal is
+  /// drawn. A ratio that isn't a positive, finite number is ignored, and the
+  /// last one kept.
+  double get devicePixelRatio => _devicePixelRatio;
+  double _devicePixelRatio = 1.0;
+  set devicePixelRatio(double value) {
+    if (!value.isFinite || value <= 0 || value == _devicePixelRatio) return;
+    _devicePixelRatio = value;
   }
+
+  /// The width of a light box-drawing line, from
+  /// [TerminalStyle.boxDrawingWeight] at the scaled font size, or null for
+  /// the default. It's rounded to whole physical pixels, at least one, so a
+  /// line covers as many pixels wherever it falls.
+  double? get _boxLineWidth {
+    final weight = _textStyle.boxDrawingWeight;
+    if (weight == null) return null;
+    final width = _textScaler.scale(_textStyle.fontSize) * weight;
+    final pixels = max(1.0, (width * _devicePixelRatio).roundToDouble());
+    return pixels / _devicePixelRatio;
+  }
+
+  Size _measureCharSize() =>
+      _textStyle.measureCellSize(textScaler: _textScaler);
+
+  TerminalCellForegroundFilter? cellForegroundFilter;
 
   /// The size of each character in the terminal.
   Size get cellSize => _cellSize;
@@ -430,6 +434,11 @@ class TerminalPainter {
         continue;
       }
 
+      if (cellForegroundFilter?.call(line, i) == false) {
+        if (charWidth == 2) i++;
+        continue;
+      }
+
       final cellOffset = offset.translate(i * cellWidth, 0);
       if (cellData.flags & CellFlags.blink != 0) {
         hasBlinkingText = true;
@@ -561,6 +570,8 @@ class TerminalPainter {
           _cellSize,
           charCode,
           _foregroundPaint,
+          lineWidth: _boxLineWidth,
+          devicePixelRatio: _devicePixelRatio,
         )) {
       _paintManualDecorations(
         canvas,

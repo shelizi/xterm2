@@ -35,6 +35,7 @@ class CustomTextEdit extends StatefulWidget {
     required this.onComposing,
     required this.onAction,
     required this.onKeyEvent,
+    this.onSelector,
     required this.focusNode,
     this.autofocus = false,
     this.readOnly = false,
@@ -58,6 +59,9 @@ class CustomTextEdit extends StatefulWidget {
 
   final KeyEventResult Function(FocusNode, KeyEvent) onKeyEvent;
 
+  /// A native editing command that remains after an IME consumes the key.
+  final void Function(String selector)? onSelector;
+
   final FocusNode focusNode;
 
   final bool autofocus;
@@ -78,8 +82,9 @@ class CustomTextEdit extends StatefulWidget {
   CustomTextEditState createState() => CustomTextEditState();
 }
 
-class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
+class CustomTextEditState extends State<CustomTextEdit> {
   TextInputConnection? _connection;
+  _TerminalTextInputClient? _client;
   int? _attachedViewId;
 
   /// The platform keeps a single input client per view. A second [CustomTextEdit]
@@ -91,6 +96,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   Timer? _suppressEnterTimer;
   Timer? _macShortcutEchoTimer;
   String? _macShortcutEcho;
+  Stopwatch? _macSubmitEcho;
 
   /// While a post-commit guard is armed, Enter-shaped input is the echo of
   /// the key that closed the IME composer, not a deliberate submit.
@@ -263,14 +269,19 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       if (_suppressesReplayEnter(event)) {
         return KeyEventResult.skipRemainingHandlers;
       }
-      // On macOS raw printable keys precede the IME's committed text. Sending
-      // both to the PTY leaks Zhuyin phonetic keys or duplicates Latin input.
-      if (_usesMacTextInputForKey(event)) {
-        return KeyEventResult.skipRemainingHandlers;
+      if (event is KeyDownEvent) {
+        _macSubmitEcho = null;
       }
+      // Upstream keyOutput distinguishes IME-owned printable characters
+      // from negotiated Kitty keys and ASCII repeats.
       final result = widget.onKeyEvent(focusNode, event);
       if (result == KeyEventResult.handled && _keepsEditingText) {
         _resetEditingState();
+        if (defaultTargetPlatform == TargetPlatform.macOS &&
+            event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.enter) {
+          _macSubmitEcho = Stopwatch()..start();
+        }
       }
       return result;
     }
@@ -279,23 +290,6 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     // candidate or closes the composer; forwarding it would submit a command
     // the user is still editing.
     return KeyEventResult.skipRemainingHandlers;
-  }
-
-  bool _usesMacTextInputForKey(KeyEvent event) {
-    if (defaultTargetPlatform != TargetPlatform.macOS || !hasInputConnection) {
-      return false;
-    }
-    final keyboard = HardwareKeyboard.instance;
-    if (keyboard.isControlPressed ||
-        keyboard.isAltPressed ||
-        keyboard.isMetaPressed) {
-      return false;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.space) {
-      return true;
-    }
-    final label = event.logicalKey.keyLabel;
-    return label.runes.length == 1 && label.runes.first >= 0x20;
   }
 
   void _openOrCloseInputConnectionIfNeeded() {
@@ -309,7 +303,9 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   bool get _shouldCreateInputConnection => kIsWeb || !widget.readOnly;
 
   int? _viewIdForConnection() {
-    return widget.viewId ?? View.maybeOf(context)?.viewId;
+    return widget.viewId ??
+        View.maybeOf(context)?.viewId ??
+        PlatformDispatcher.instance.implicitView?.viewId;
   }
 
   void _openInputConnection() {
@@ -333,7 +329,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     } else {
       final viewId = _viewIdForConnection();
       if (viewId == null) {
-        throw Exception('Cannot open input connection without a valid viewId.');
+        return;
       }
       // A new platform client starts with an empty composition/buffer. Keep
       // the local state in sync before attaching, including after a native
@@ -349,7 +345,10 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
         enableIMEPersonalizedLearning: false,
       );
 
-      _connection = TextInput.attach(this, config);
+      _client?.detach();
+      final client = _TerminalTextInputClient(this);
+      _client = client;
+      _connection = TextInput.attach(client, config);
 
       _connection!.show();
 
@@ -384,6 +383,8 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       _attachedOwners.remove(_attachedViewId);
     }
     _attachedViewId = null;
+    _client?.detach();
+    _client = null;
     _connection = null;
     _resetLocalInputState(notifyComposing: notifyComposing);
   }
@@ -393,6 +394,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     _currentEditingState = _initEditingState;
     _sent = '';
     _clearMacShortcutTextEcho();
+    _macSubmitEcho = null;
     _suppressEnterTimer?.cancel();
     _suppressEnterTimer = null;
     if (!wasComposing || !notifyComposing) return;
@@ -472,17 +474,10 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     }
   }
 
-  @override
   TextEditingValue? get currentTextEditingValue {
     return _currentEditingState;
   }
 
-  @override
-  AutofillScope? get currentAutofillScope {
-    return null;
-  }
-
-  @override
   void updateEditingValue(TextEditingValue value) {
     final previousText = _currentEditingState.text;
     final wasComposing = !_currentEditingState.composing.isCollapsed;
@@ -516,10 +511,14 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       if (!isComposing && text.length > _maximumEditingLength) {
         _resetEditingState();
       }
-      if (wasComposing &&
-          !isComposing &&
-          defaultTargetPlatform == TargetPlatform.windows) {
-        _armEnterReplayGuard();
+      if (wasComposing && !isComposing) {
+        if (defaultTargetPlatform == TargetPlatform.windows) {
+          _armEnterReplayGuard();
+        } else if (defaultTargetPlatform == TargetPlatform.macOS) {
+          _macSubmitEcho = Stopwatch()..start();
+        }
+      } else if (!wasComposing && !isComposing && text != previousText) {
+        _macSubmitEcho = null;
       }
       return;
     }
@@ -575,16 +574,28 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     }
   }
 
-  @override
+  void performSelector(String selectorName) {
+    if (!_currentEditingState.composing.isCollapsed) return;
+    widget.onSelector?.call(selectorName);
+    _resetEditingState();
+  }
+
   void performAction(TextInputAction action) {
     // print('performAction $action');
     if (action == TextInputAction.done || action == TextInputAction.newline) {
       // A submit-shaped action that arrives while the IME owns the text is
-      // the candidate/commit key, not a terminal submission. macOS drops it
-      // unconditionally because Return also arrives as a hardware key.
-      if (defaultTargetPlatform == TargetPlatform.macOS ||
-          !_currentEditingState.composing.isCollapsed) {
+      // the candidate/commit key, not a terminal submission. On macOS a
+      // recently handled Return or composition commit can echo as an action,
+      // but an independent native action must still work.
+      if (!_currentEditingState.composing.isCollapsed) {
         return;
+      }
+      if (defaultTargetPlatform == TargetPlatform.macOS) {
+        final echo = _macSubmitEcho;
+        _macSubmitEcho = null;
+        if (echo != null && echo.elapsed < _macShortcutEchoGuard) {
+          return;
+        }
       }
       if (_suppressesReplayEnter(const KeyDownEvent(
         physicalKey: PhysicalKeyboardKey.enter,
@@ -615,40 +626,67 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     return _suppressEnterTimer != null;
   }
 
-  @override
-  void updateFloatingCursor(RawFloatingCursorPoint point) {
-    // print('updateFloatingCursor $point');
-  }
-
-  @override
-  void showAutocorrectionPromptRect(int start, int end) {
-    // print('showAutocorrectionPromptRect');
-  }
-
-  @override
   void connectionClosed() {
     // The framework owns the native close; only release our local ownership
     // and reset state. Do not send a second platform clearClient.
     _closeInputConnectionIfNeeded(platformAlreadyClosed: true);
   }
+}
 
-  @override
-  void performPrivateCommand(String action, Map<String, dynamic> data) {
-    // print('performPrivateCommand $action');
+/// Hands what the platform's text input does to a [CustomTextEditState],
+/// until [detach]: after that every call does nothing and it holds
+/// nothing of the terminal.
+class _TerminalTextInputClient with TextInputClient {
+  _TerminalTextInputClient(this._state);
+
+  CustomTextEditState? _state;
+
+  void detach() {
+    _state = null;
   }
 
   @override
-  void insertTextPlaceholder(Size size) {
-    // print('insertTextPlaceholder');
+  TextEditingValue? get currentTextEditingValue =>
+      _state?._currentEditingState ?? TextEditingValue.empty;
+
+  @override
+  AutofillScope? get currentAutofillScope => null;
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    _state?.updateEditingValue(value);
   }
 
   @override
-  void removeTextPlaceholder() {
-    // print('removeTextPlaceholder');
+  void performSelector(String selectorName) {
+    _state?.performSelector(selectorName);
   }
 
   @override
-  void showToolbar() {
-    // print('showToolbar');
+  void performAction(TextInputAction action) {
+    _state?.performAction(action);
   }
+
+  @override
+  void connectionClosed() {
+    _state?.connectionClosed();
+  }
+
+  @override
+  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+
+  @override
+  void showAutocorrectionPromptRect(int start, int end) {}
+
+  @override
+  void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  @override
+  void insertTextPlaceholder(Size size) {}
+
+  @override
+  void removeTextPlaceholder() {}
+
+  @override
+  void showToolbar() {}
 }

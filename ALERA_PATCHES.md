@@ -1,6 +1,6 @@
 # Alera compatibility audit
 
-The upstream base is SoFluffyOS/xterm2 `2a339558ba103e38a304a4eda7c984b45c47e186` (5.3.0). `next` is this fork's default integration branch. `master` is an exact mirror of the upstream default branch; sync the fork into `master`, then separately review any integration into `next`. Both branches are permanent. Preserve tags and releases during branch cleanup. This fork is consumed through Git submodules and is not published on pub.dev.
+The upstream base is SoFluffyOS/xterm2 `8e89b3a5c213af77ecb5ee918e7564d0e83b2ef9` (5.6.0, xterm2_core 1.1.0). `next` is this fork's default integration branch. `master` is an exact mirror of the upstream default branch; sync the fork into `master`, then separately review any integration into `next`. Both branches are permanent. Preserve tags and releases during branch cleanup. This fork is consumed through Git submodules and is not published on pub.dev. Consumers override xterm2_core to the matching local core directory rather than mixing released and forked state machines.
 
 ## Retained upstream behavior
 
@@ -38,7 +38,7 @@ Legacy isolated combining marks are retained through `preserveOrphanCombiningMar
 
 ## Integration controls
 
-- Desktop IME committed-text tracking is backported from SoFluffyOS/xterm2 `7ba5af0` and `6a6b8b1` (upstream 5.6.0). The desktop input buffer stays intact across commits; only committed content is sent, and the buffer is cleared on handled keys/actions or at the upstream length limit. Keep Alera's view ownership, Windows Enter replay guard, macOS paste echo guard and existing mobile input behavior. This is a targeted source backport, not a full 5.6/Core package migration. The direct merge requires resolving Core/package/renderer conflicts. Regression tests cover extended preedit, consecutive Korean syllables, committed text rewrites, focus changes and shortcut compatibility.
+- The complete 5.6.0 upstream history is merged. Desktop IME committed-text tracking, keyOutput routing, native selectors and detachable text-input clients follow upstream. The desktop input buffer stays intact across commits; only committed content is sent, and the buffer is cleared on handled keys/actions or at the upstream length limit. Retain Alera's early per-view ownership, Windows Enter replay guard, bounded macOS submit/paste echo guards and existing mobile input behavior. Suppress orphan Kitty release reports for presses delegated to the IME; preserve negotiated hardware key sequences. Regression tests cover extended preedit, consecutive Korean syllables, committed text rewrites, focus changes and shortcut compatibility.
 
 - `TerminalView.onPaste` and `onCopy` keep the embedding application's clipboard and image-paste policy. `mouseWheelSensitivity`, `TerminalStyle.fontWeight` and nullable `cursorBlink` preserve configurable presentation and interaction.
 - `shiftOverridesMouseReporting: true` keeps Shift available for local selection even when the terminal application requests Shift capture.
@@ -51,7 +51,7 @@ Legacy isolated combining marks are retained through `preserveOrphanCombiningMar
 
 Native OSC 8 storage remains bounded at 4,096 entries. At capacity, full-buffer pruning is separated by 256 rejected allocation attempts, including when the previous scan reclaimed only one slot. Existing referenced links are retained; reclaiming erased links can be delayed by that bounded number of attempts. Reset clears the delay. `alera_hyperlink_capacity_test` covers retained links and eventual reclamation; `dart run script/hyperlink_capacity_benchmark.dart` measures repeated 1,000-link batches across capacity.
 
-Local Linux validation uses isolated Flutter 3.44.8 / Dart 3.12.2. The unmodified upstream suite passed 742 tests with two skips and two existing failures in `TerminalView.textScaler` goldens. After compatibility changes and regression additions, 851 non-golden tests passed with two skips. The same two golden failures remain; no golden images were regenerated to hide those differences.
+The earlier 5.3.0 Linux validation used Flutter 3.44.8 / Dart 3.12.2 and passed 851 non-golden tests with two skips after compatibility changes. The 5.6.0 Windows integration passed 708 pure Dart core tests and 404 Flutter tests with two skips, excluding the known platform-golden tests. No golden images were regenerated.
 
 The two upstream golden tests are tagged `platform-golden`: CI gates all other tests and reports the golden job separately without making its known platform/SDK mismatch block compatibility changes. `flutter test` without filters still executes and reports them. Alera's migration report records application, platform and benchmark results separately.
 

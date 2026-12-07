@@ -5,14 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:xterm2/src/core/buffer/cell_offset.dart';
-import 'package:xterm2/src/core/color_scheme.dart';
-import 'package:xterm2/src/core/input/event.dart';
-import 'package:xterm2/src/core/input/keys.dart';
-import 'package:xterm2/src/core/platform.dart';
-import 'package:xterm2/src/terminal.dart';
+import 'package:xterm2_core/xterm2_core.dart';
 import 'package:xterm2/src/ui/controller.dart';
-import 'package:xterm2/src/ui/cursor_type.dart';
 import 'package:xterm2/src/ui/custom_text_edit.dart';
 import 'package:xterm2/src/ui/gesture/gesture_handler.dart';
 import 'package:xterm2/src/ui/input_map.dart';
@@ -22,6 +16,8 @@ import 'package:xterm2/src/ui/keyboard_listener.dart';
 import 'package:xterm2/src/ui/keyboard_visibility.dart';
 import 'package:xterm2/src/ui/kitty_modifier_key_filter.dart';
 import 'package:xterm2/src/ui/palette_builder.dart';
+import 'package:xterm2/src/ui/pointer_input.dart';
+import 'package:xterm2/src/ui/paint_extension.dart';
 import 'package:xterm2/src/ui/render.dart';
 import 'package:xterm2/src/ui/scroll_handler.dart';
 import 'package:xterm2/src/ui/shortcut/actions.dart';
@@ -116,11 +112,13 @@ class TerminalView extends StatefulWidget {
     this.onHyperlinkTap,
     this.onSecondaryTapDown,
     this.onSecondaryTapUp,
+    this.onLongPressStart,
     this.mouseCursor = SystemMouseCursors.text,
     this.keyboardType = TextInputType.emailAddress,
     this.keyboardAppearance = Brightness.dark,
     this.cursorType = TerminalCursorType.block,
     this.alwaysShowCursor = false,
+    this.paintExtension,
     this.deleteDetection = false,
     this.shortcuts,
     this.onKeyEvent,
@@ -129,9 +127,11 @@ class TerminalView extends StatefulWidget {
     this.simulateScroll = true,
     this.mouseWheelSensitivity = 1,
     this.shiftOverridesMouseReporting = false,
+    this.dragOverridesMouseReporting = false,
     this.onPaste,
     this.onCopy,
     this.cursorBlink,
+    this.touchScrollLinesPerWheelEvent = 1,
   });
 
   /// The underlying terminal that this widget renders.
@@ -139,6 +139,12 @@ class TerminalView extends StatefulWidget {
 
   /// Keep Shift available for local selection even when a TUI requests capture.
   final bool shiftOverridesMouseReporting;
+
+  /// Keep a primary-button drag as local selection even when a TUI requests
+  /// capture. Clicks and wheel input still reach the application; a press
+  /// that turns into a drag is never reported, and a press that does not is
+  /// reported as a click on release.
+  final bool dragOverridesMouseReporting;
   final Future<void> Function()? onPaste;
   final Future<void> Function(String text)? onCopy;
 
@@ -197,6 +203,11 @@ class TerminalView extends StatefulWidget {
   /// Function called when the user stops holding down a secondary button.
   final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
 
+  /// Called when a finger holds still on the terminal for a long press. When
+  /// set, a long press no longer selects the word under the finger; it is
+  /// left to this callback, such as to open a menu.
+  final void Function(LongPressStartDetails, CellOffset)? onLongPressStart;
+
   /// The mouse cursor for mouse pointers that are hovering over the terminal.
   /// [SystemMouseCursors.text] by default.
   final MouseCursor mouseCursor;
@@ -216,6 +227,9 @@ class TerminalView extends StatefulWidget {
   /// Whether to always show the cursor. This is useful for debugging.
   /// [false] by default.
   final bool alwaysShowCursor;
+
+  /// Application-owned graphics painted within the terminal viewport.
+  final TerminalPaintExtension? paintExtension;
 
   /// Workaround to detect delete key for platforms and IMEs that does not
   /// emit hardware delete event. Prefered on mobile platforms. [false] by
@@ -242,7 +256,15 @@ class TerminalView extends StatefulWidget {
   /// scrolling, the terminal will simulate scrolling by sending up/down arrow
   /// keys to the application. This is standard behavior for most terminal
   /// emulators. True by default.
+  ///
+  /// Scroll routing does not depend on [readOnly]: an application that owns
+  /// its scroll (alternate screen or mouse reporting) still receives wheel
+  /// reports, or these simulated keys, from a read-only view.
   final bool simulateScroll;
+
+  /// Lines of finger travel that produce one wheel report when the
+  /// application owns scrolling. 1 by default, which matches a mouse notch.
+  final int touchScrollLinesPerWheelEvent;
 
   @override
   State<TerminalView> createState() => TerminalViewState();
@@ -257,6 +279,7 @@ class TerminalViewState extends State<TerminalView> {
   /// Kitty event-reporting mode it otherwise appears as a standalone release,
   /// even though its corresponding press was consumed by this widget.
   final Set<PhysicalKeyboardKey> _handledShortcutKeys = {};
+  final Set<PhysicalKeyboardKey> _imeOwnedKeys = {};
 
   final _customTextEditKey = GlobalKey<CustomTextEditState>();
 
@@ -277,8 +300,6 @@ class TerminalViewState extends State<TerminalView> {
   late final int? Function(int, int?) _colorQuery = _resolveColorQuery;
 
   late final void Function(String, String) _clipboardStore = _storeClipboard;
-
-  late final Future<String?> Function(String) _clipboardQuery = _queryClipboard;
 
   RenderTerminal get renderTerminal {
     final context = _viewportKey.currentContext;
@@ -389,29 +410,23 @@ class TerminalViewState extends State<TerminalView> {
     }
   }
 
+  // An OSC 52 query is not answered from the clipboard by default: any output
+  // the program prints may ask, a file shown with cat included, and the answer
+  // goes back to the program. A host that wants to answer sets
+  // Terminal.onClipboardQuery itself.
   void _installClipboardHandlers(Terminal terminal) {
     terminal.onClipboardStore ??= _clipboardStore;
-    terminal.onClipboardQuery ??= _clipboardQuery;
   }
 
   void _removeClipboardHandlers(Terminal terminal) {
     if (terminal.onClipboardStore == _clipboardStore) {
       terminal.onClipboardStore = null;
     }
-    if (terminal.onClipboardQuery == _clipboardQuery) {
-      terminal.onClipboardQuery = null;
-    }
   }
 
   void _storeClipboard(String selector, String text) {
     if (!_focusNode.hasFocus) return;
     unawaited(Clipboard.setData(ClipboardData(text: text)));
-  }
-
-  Future<String?> _queryClipboard(String selector) async {
-    if (!_focusNode.hasFocus) return null;
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    return data?.text;
   }
 
   int? _resolveColorQuery(int code, int? index) {
@@ -466,11 +481,13 @@ class TerminalViewState extends State<TerminalView> {
           backgroundOpacity: widget.backgroundOpacity,
           textStyle: widget.textStyle,
           textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
           theme: widget.theme,
           focusNode: _focusNode,
           cursorType: widget.cursorType,
           cursorBlink: widget.cursorBlink,
           alwaysShowCursor: widget.alwaysShowCursor,
+          paintExtension: widget.paintExtension,
           activeHyperlinkId: _activeHyperlinkId,
           onEditableRect: _onEditableRect,
           composingText: _composingText,
@@ -485,6 +502,7 @@ class TerminalViewState extends State<TerminalView> {
       mouseWheelSensitivity: widget.mouseWheelSensitivity,
       shiftOverridesMouseReporting: widget.shiftOverridesMouseReporting,
       readOnly: widget.readOnly,
+      touchScrollLinesPerWheelEvent: widget.touchScrollLinesPerWheelEvent,
       sendMouseEvent: (button, state, offset, {required modifiers}) {
         return renderTerminal.mouseEvent(
           button,
@@ -526,6 +544,7 @@ class TerminalViewState extends State<TerminalView> {
           }
         },
         onKeyEvent: _handleKeyEvent,
+        onSelector: _onSelector,
         readOnly: widget.readOnly,
         child: child,
       );
@@ -552,16 +571,16 @@ class TerminalViewState extends State<TerminalView> {
       child: child,
     );
 
-    child = KeyboardVisibilty(
-      onKeyboardShow: _onKeyboardShow,
-      child: child,
-    );
+    child = KeyboardVisibilty(onKeyboardShow: _onKeyboardShow, child: child);
 
     child = TerminalGestureHandler(
       terminalView: this,
       terminalController: _controller,
       onTapUp: _onTapUp,
       onTapDown: _onTapDown,
+      onFingerTapUp: _onFingerTapUp,
+      onLongPressStart:
+          widget.onLongPressStart != null ? _onLongPressStart : null,
       onSecondaryTapDown:
           widget.onSecondaryTapDown != null ? _onSecondaryTapDown : null,
       onSecondaryTapUp:
@@ -581,8 +600,9 @@ class TerminalViewState extends State<TerminalView> {
     );
 
     child = Container(
-      color:
-          widget.theme.background.withValues(alpha: widget.backgroundOpacity),
+      color: widget.theme.background.withValues(
+        alpha: widget.backgroundOpacity,
+      ),
       padding: widget.padding,
       child: child,
     );
@@ -658,7 +678,25 @@ class TerminalViewState extends State<TerminalView> {
     return false;
   }
 
-  void _onTapDown(_) {
+  /// A mouse acts on the press; a finger waits for the tap to lift, so a
+  /// finger that scrolls or holds for a menu neither clears the selection nor
+  /// brings up the keyboard.
+  void _onTapDown(TapDownDetails details) {
+    if (isFingerPointer(details.kind)) return;
+    _activate();
+  }
+
+  void _onFingerTapUp(TapUpDetails details) {
+    _activate();
+  }
+
+  void _onLongPressStart(LongPressStartDetails details) {
+    final offset = renderTerminal.getCellOffset(details.localPosition);
+    widget.onLongPressStart?.call(details, offset);
+  }
+
+  /// Clears the selection, or else asks for the keyboard.
+  void _activate() {
     if (_controller.selection != null &&
         !HardwareKeyboard.instance.isShiftPressed) {
       _controller.clearSelection();
@@ -761,6 +799,11 @@ class TerminalViewState extends State<TerminalView> {
     if (event is KeyUpEvent && _handledShortcutKeys.remove(event.physicalKey)) {
       return KeyEventResult.handled;
     }
+    // A press left to TextInput did not send a negotiated hardware key
+    // press. Do not send its unpaired Kitty release to the application.
+    if (event is KeyUpEvent && _imeOwnedKeys.remove(event.physicalKey)) {
+      return KeyEventResult.skipRemainingHandlers;
+    }
     if (event is KeyRepeatEvent &&
         _handledShortcutKeys.contains(event.physicalKey)) {
       return KeyEventResult.handled;
@@ -769,6 +812,7 @@ class TerminalViewState extends State<TerminalView> {
       // Recover if the previous release was delivered to a different focus
       // target. This press starts a fresh shortcut or ordinary key lifecycle.
       _handledShortcutKeys.remove(event.physicalKey);
+      _imeOwnedKeys.remove(event.physicalKey);
     }
 
     final resultOverride = widget.onKeyEvent?.call(focusNode, event);
@@ -792,10 +836,7 @@ class TerminalViewState extends State<TerminalView> {
     }
 
     // ignore: invalid_use_of_protected_member
-    final shortcutResult = _shortcutManager.handleKeypress(
-      context,
-      event,
-    );
+    final shortcutResult = _shortcutManager.handleKeypress(context, event);
 
     if (shortcutResult != KeyEventResult.ignored) {
       if (event is KeyDownEvent) {
@@ -834,7 +875,7 @@ class TerminalViewState extends State<TerminalView> {
     final lockModes = hardwareKeyboard.lockModesEnabled;
     final altGraphActive = _isAltGraphActive(event, hardwareKeyboard);
 
-    final handled = widget.terminal.keyInput(
+    final output = widget.terminal.keyOutput(
       terminalKey,
       ctrl: hardwareKeyboard.isControlPressed && !altGraphActive,
       alt: hardwareKeyboard.isAltPressed && !altGraphActive,
@@ -848,24 +889,100 @@ class TerminalViewState extends State<TerminalView> {
         _ => text,
       },
     );
+    final insertsFallback = output == null &&
+        text != null &&
+        _shouldInsertTextFallback(
+          text,
+          eventType,
+          altGraphActive: altGraphActive,
+        );
 
-    if (handled) {
+    // A key that only types its character is the input method's to type:
+    // it may compose it with the keys around it first, as Korean, Japanese
+    // and Chinese input do. Other handlers stay out of it.
+    // Keys with Option, Control, Command or AltGr, and a held ASCII key's
+    // repeats, stay on the terminal's own path.
+    final typesItsCharacter = event.character == text &&
+        (output == text || insertsFallback) &&
+        eventType != TerminalKeyEventType.release;
+    final hasOtherModifiers = hardwareKeyboard.isControlPressed ||
+        hardwareKeyboard.isAltPressed ||
+        hardwareKeyboard.isMetaPressed ||
+        altGraphActive;
+    final repeatsAscii = eventType == TerminalKeyEventType.repeat &&
+        text != null &&
+        text.codeUnits.every((unit) => unit < 0x80);
+    if (typesItsCharacter &&
+        !hasOtherModifiers &&
+        !repeatsAscii &&
+        _isPrintable(text) &&
+        _composesTypedText) {
+      _imeOwnedKeys.add(event.physicalKey);
+      return KeyEventResult.skipRemainingHandlers;
+    }
+
+    if (output != null) {
+      widget.terminal.onOutput?.call(output);
       _scrollToBottom();
       return KeyEventResult.handled;
     }
 
-    if (text case final fallbackText?
-        when _shouldInsertTextFallback(
-          fallbackText,
-          eventType,
-          altGraphActive: altGraphActive,
-        )) {
-      widget.terminal.textInput(fallbackText);
+    if (insertsFallback) {
+      widget.terminal.textInput(text);
       _scrollToBottom();
       return KeyEventResult.handled;
     }
 
     return KeyEventResult.ignored;
+  }
+
+  /// Whether keys left unhandled go on to the system's input method, which
+  /// types them through the text input connection: on desktop systems.
+  bool get _composesTypedText {
+    if (kIsWeb || !hasInputConnection) {
+      return false;
+    }
+
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.macOS ||
+      TargetPlatform.windows ||
+      TargetPlatform.linux =>
+        true,
+      _ => false,
+    };
+  }
+
+  bool _isPrintable(String? text) {
+    if (text == null || text.isEmpty) {
+      return false;
+    }
+
+    final unit = text.codeUnitAt(0);
+    return unit >= 0x20 && unit != 0x7F;
+  }
+
+  /// What macOS asks for when a key ended a composition and still has its
+  /// own job to do: the input method took the key itself.
+  static const _selectorKeys = {
+    'moveLeft:': TerminalKey.arrowLeft,
+    'moveRight:': TerminalKey.arrowRight,
+    'moveUp:': TerminalKey.arrowUp,
+    'moveDown:': TerminalKey.arrowDown,
+    'deleteBackward:': TerminalKey.backspace,
+    'deleteForward:': TerminalKey.delete,
+    'insertTab:': TerminalKey.tab,
+    'cancelOperation:': TerminalKey.escape,
+  };
+
+  void _onSelector(String selector) {
+    final key = _selectorKeys[selector];
+    if (key == null) {
+      return;
+    }
+
+    if (widget.terminal.keyInput(key)) {
+      _scrollToBottom();
+    }
   }
 
   bool _shouldInsertTextFallback(
@@ -893,10 +1010,7 @@ class TerminalViewState extends State<TerminalView> {
     return true;
   }
 
-  bool _isAltGraphActive(
-    KeyEvent event,
-    HardwareKeyboard hardwareKeyboard,
-  ) {
+  bool _isAltGraphActive(KeyEvent event, HardwareKeyboard hardwareKeyboard) {
     if (widget.terminal.platform == TerminalTargetPlatform.macos) return false;
     if (hardwareKeyboard.isLogicalKeyPressed(LogicalKeyboardKey.altGraph)) {
       return true;
@@ -997,11 +1111,13 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.backgroundOpacity,
     required this.textStyle,
     required this.textScaler,
+    required this.devicePixelRatio,
     required this.theme,
     required this.focusNode,
     required this.cursorType,
     this.cursorBlink,
     required this.alwaysShowCursor,
+    this.paintExtension,
     this.activeHyperlinkId,
     this.onEditableRect,
     this.composingText,
@@ -1023,6 +1139,8 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final TextScaler textScaler;
 
+  final double devicePixelRatio;
+
   final TerminalTheme theme;
 
   final FocusNode focusNode;
@@ -1032,6 +1150,8 @@ class _TerminalView extends LeafRenderObjectWidget {
   final bool? cursorBlink;
 
   final bool alwaysShowCursor;
+
+  final TerminalPaintExtension? paintExtension;
 
   final int? activeHyperlinkId;
 
@@ -1050,11 +1170,13 @@ class _TerminalView extends LeafRenderObjectWidget {
       backgroundOpacity: backgroundOpacity,
       textStyle: textStyle,
       textScaler: textScaler,
+      devicePixelRatio: devicePixelRatio,
       theme: theme,
       focusNode: focusNode,
       cursorType: cursorType,
       cursorBlink: cursorBlink,
       alwaysShowCursor: alwaysShowCursor,
+      paintExtension: paintExtension,
       activeHyperlinkId: activeHyperlinkId,
       onEditableRect: onEditableRect,
       composingText: composingText,
@@ -1072,11 +1194,13 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..backgroundOpacity = backgroundOpacity
       ..textStyle = textStyle
       ..textScaler = textScaler
+      ..devicePixelRatio = devicePixelRatio
       ..theme = theme
       ..focusNode = focusNode
       ..cursorType = cursorType
       ..cursorBlink = cursorBlink
       ..alwaysShowCursor = alwaysShowCursor
+      ..paintExtension = paintExtension
       ..activeHyperlinkId = activeHyperlinkId
       ..onEditableRect = onEditableRect
       ..composingText = composingText;

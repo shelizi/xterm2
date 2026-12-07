@@ -3,20 +3,12 @@ import 'dart:math' show max, min;
 import 'dart:ui';
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
-import 'package:xterm2/src/core/buffer/buffer.dart';
-import 'package:xterm2/src/core/buffer/cell_offset.dart';
-import 'package:xterm2/src/core/buffer/range.dart';
-import 'package:xterm2/src/core/buffer/range_line.dart';
-import 'package:xterm2/src/core/buffer/segment.dart';
-import 'package:xterm2/src/core/cell.dart';
-import 'package:xterm2/src/core/mouse/button.dart';
-import 'package:xterm2/src/core/mouse/button_state.dart';
-import 'package:xterm2/src/core/mouse/modifiers.dart';
-import 'package:xterm2/src/terminal.dart';
+import 'package:xterm2_core/xterm2_core.dart';
 import 'package:xterm2/src/ui/controller.dart';
-import 'package:xterm2/src/ui/cursor_type.dart';
 import 'package:xterm2/src/ui/painter.dart';
+import 'package:xterm2/src/ui/paint_extension.dart';
 import 'package:xterm2/src/ui/selection_mode.dart';
 import 'package:xterm2/src/ui/terminal_size.dart';
 import 'package:xterm2/src/ui/terminal_text_style.dart';
@@ -34,11 +26,13 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     required double backgroundOpacity,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
+    double devicePixelRatio = 1.0,
     required TerminalTheme theme,
     required FocusNode focusNode,
     required TerminalCursorType cursorType,
     bool? cursorBlink,
     required bool alwaysShowCursor,
+    TerminalPaintExtension? paintExtension,
     int? activeHyperlinkId,
     EditableRectCallback? onEditableRect,
     String? composingText,
@@ -52,6 +46,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _cursorType = cursorType,
         _cursorBlink = cursorBlink,
         _alwaysShowCursor = alwaysShowCursor,
+        _paintExtension = paintExtension,
         _activeHyperlinkId = activeHyperlinkId,
         _onEditableRect = onEditableRect,
         _composingText = composingText,
@@ -59,7 +54,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
           theme: theme,
           textStyle: textStyle,
           textScaler: textScaler,
-        );
+          cellForegroundFilter: paintExtension?.cellForegroundFilter,
+        )..devicePixelRatio = devicePixelRatio;
 
   Terminal _terminal;
   set terminal(Terminal terminal) {
@@ -123,6 +119,12 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsLayout();
   }
 
+  set devicePixelRatio(double value) {
+    if (value == _painter.devicePixelRatio) return;
+    _painter.devicePixelRatio = value;
+    markNeedsPaint();
+  }
+
   set theme(TerminalTheme value) {
     if (value == _painter.theme) return;
     _painter.theme = value;
@@ -174,6 +176,16 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsPaint();
   }
 
+  TerminalPaintExtension? _paintExtension;
+  set paintExtension(TerminalPaintExtension? value) {
+    if (identical(value, _paintExtension)) return;
+    if (attached) _paintExtension?.repaint?.removeListener(markNeedsPaint);
+    _paintExtension = value;
+    _painter.cellForegroundFilter = value?.cellForegroundFilter;
+    if (attached) _paintExtension?.repaint?.addListener(markNeedsPaint);
+    markNeedsPaint();
+  }
+
   TerminalSize? _viewportSize;
 
   final TerminalPainter _painter;
@@ -215,12 +227,35 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   var _lastTerminalHeight = 0;
 
+  var _lastCursorY = 0;
+
   var _lastForceScrollToBottomGeneration = 0;
+
+  var _lastScreenClearGeneration = 0;
+
+  var _lastEvictedLineCount = 0;
 
   Buffer? _lastTerminalBuffer;
 
+  /// Offset from the top of the buffer the reader chose when they scrolled
+  /// away from the bottom. Layout returns to it whenever the buffer collapses
+  /// and regrows underneath (an application clearing and reprinting its
+  /// transcript), which plain clamping would turn into a jump to the top.
+  var _anchorPixels = 0.0;
+
+  Timer? _clearFollowTimer;
+
+  /// How long a screen clear may stay empty before the viewport follows it to
+  /// the bottom. A clear-and-reprint refills the buffer well inside this.
+  static const clearFollowGrace = Duration(milliseconds: 300);
+
   void _onScroll() {
-    _stickToBottom = _scrollOffset >= _maxScrollExtent;
+    _stickToBottom = _scrollOffset >= _stickyScrollOffset;
+    if (!_stickToBottom) {
+      _anchorPixels = _scrollOffset;
+    }
+    // The reader picked a place after the clear; that decision stands.
+    _cancelClearFollow();
     markNeedsLayout();
     _notifyEditableRect();
   }
@@ -230,23 +265,53 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsPaint();
   }
 
+  /// Whether [performLayout] is running. Its resize of the terminal ends
+  /// synchronized output (mode 2026) when the application is in the middle of
+  /// a frame, and the terminal notifies at once, inside the layout: the change
+  /// is the one this layout is making, and asking for another would dirty a
+  /// render object while it is being laid out.
+  var _layingOut = false;
+
+  /// Whether the editable rect is to be reported after the frame: inside a
+  /// layout the cursor's place on screen is not known yet.
+  var _editableRectAfterFrame = false;
+
   void _onTerminalChange() {
     _updateCursorBlinking();
-    final bufferChanged = !identical(_terminal.buffer, _lastTerminalBuffer);
+    final buffer = _terminal.buffer;
+    final bufferChanged = !identical(buffer, _lastTerminalBuffer);
     if (bufferChanged && _controller.selection != null) {
       _controller.clearSelection();
     }
-    final forceScrollToBottom =
-        _terminal.buffer.forceScrollToBottomGeneration !=
-            _lastForceScrollToBottomGeneration;
+    final forceScrollToBottom = buffer.forceScrollToBottomGeneration !=
+        _lastForceScrollToBottomGeneration;
+    var anchorMoved = false;
     if (forceScrollToBottom) {
       _stickToBottom = true;
+      _cancelClearFollow();
+    } else if (!bufferChanged && !_stickToBottom) {
+      anchorMoved = _followEvictedLines(buffer);
+      if (buffer.screenClearGeneration != _lastScreenClearGeneration) {
+        _scheduleClearFollow();
+      }
     }
     final needsLayout = forceScrollToBottom ||
-        _terminal.buffer.lines.length != _lastTerminalLineCount ||
+        anchorMoved ||
+        buffer.lines.length != _lastTerminalLineCount ||
         _terminal.viewWidth != _lastTerminalWidth ||
-        _terminal.viewHeight != _lastTerminalHeight;
+        _terminal.viewHeight != _lastTerminalHeight ||
+        // A view taller than its terminal follows the cursor, not the end.
+        (!_autoResize &&
+            _stickToBottom &&
+            _terminal.buffer.absoluteCursorY != _lastCursorY);
     _recordTerminalLayoutState();
+    if (_layingOut) {
+      // The layout under way reads the state just recorded and lays the lines
+      // out after it; what was painted before is stale.
+      markNeedsPaint();
+      _notifyEditableRectAfterFrame();
+      return;
+    }
     if (needsLayout) {
       markNeedsLayout();
     } else {
@@ -255,13 +320,60 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     _notifyEditableRect();
   }
 
+  void _notifyEditableRectAfterFrame() {
+    if (_editableRectAfterFrame) return;
+    _editableRectAfterFrame = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _editableRectAfterFrame = false;
+      if (attached) _notifyEditableRect();
+    });
+  }
+
+  /// A full buffer drops its oldest line for every new one, which moves all
+  /// content up a line; the anchor moves with the text it points at.
+  bool _followEvictedLines(Buffer buffer) {
+    final evicted = buffer.lines.evictedCount - _lastEvictedLineCount;
+    if (evicted <= 0) return false;
+    final moved = max(0.0, _anchorPixels - evicted * lineHeight);
+    if (moved == _anchorPixels) return false;
+    _anchorPixels = moved;
+    return true;
+  }
+
+  /// An erase leaves the reader where they are for [clearFollowGrace]. If the
+  /// application refills the buffer in that time it reprinted, and layout has
+  /// already put the same text back under the anchor; if it stays empty the
+  /// screen really was cleared and the viewport follows it down.
+  void _scheduleClearFollow() {
+    if (_terminal.buffer.linesPushedSinceScreenClear > 0) {
+      _cancelClearFollow();
+      return;
+    }
+    _clearFollowTimer?.cancel();
+    _clearFollowTimer = Timer(clearFollowGrace, () {
+      _clearFollowTimer = null;
+      if (!attached || _stickToBottom) return;
+      if (_terminal.buffer.linesPushedSinceScreenClear > 0) return;
+      _stickToBottom = true;
+      markNeedsLayout();
+    });
+  }
+
+  void _cancelClearFollow() {
+    _clearFollowTimer?.cancel();
+    _clearFollowTimer = null;
+  }
+
   void _recordTerminalLayoutState() {
-    _lastTerminalBuffer = _terminal.buffer;
-    _lastTerminalLineCount = _terminal.buffer.lines.length;
+    final buffer = _terminal.buffer;
+    _lastTerminalBuffer = buffer;
+    _lastTerminalLineCount = buffer.lines.length;
     _lastTerminalWidth = _terminal.viewWidth;
     _lastTerminalHeight = _terminal.viewHeight;
-    _lastForceScrollToBottomGeneration =
-        _terminal.buffer.forceScrollToBottomGeneration;
+    _lastCursorY = buffer.absoluteCursorY;
+    _lastForceScrollToBottomGeneration = buffer.forceScrollToBottomGeneration;
+    _lastScreenClearGeneration = buffer.screenClearGeneration;
+    _lastEvictedLineCount = buffer.lines.evictedCount;
   }
 
   void _onControllerUpdate() {
@@ -279,6 +391,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     _terminal.addListener(_onTerminalChange);
     _controller.addListener(_onControllerUpdate);
     _focusNode.addListener(_onFocusChange);
+    _paintExtension?.repaint?.addListener(markNeedsPaint);
     _updateCursorBlinking(force: true);
   }
 
@@ -286,10 +399,12 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   void detach() {
     _stopCursorBlinking();
     _stopTextBlinking();
+    _cancelClearFollow();
     _offset.removeListener(_onScroll);
     _terminal.removeListener(_onTerminalChange);
     _controller.removeListener(_onControllerUpdate);
     _focusNode.removeListener(_onFocusChange);
+    _paintExtension?.repaint?.removeListener(markNeedsPaint);
     super.detach();
   }
 
@@ -297,6 +412,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   void dispose() {
     _stopCursorBlinking();
     _stopTextBlinking();
+    _wholeFrame?.picture.dispose();
+    _wholeFrame = null;
     _painter.dispose();
     super.dispose();
   }
@@ -376,14 +493,44 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   void performLayout() {
     size = constraints.biggest;
 
-    _updateViewportSize();
+    _layingOut = true;
+    try {
+      _updateViewportSize();
+    } finally {
+      _layingOut = false;
+    }
     _recordTerminalLayoutState();
 
     _updateScrollOffset();
 
     if (_stickToBottom) {
-      _offset.correctBy(_maxScrollExtent - _scrollOffset);
+      _offset.correctBy(_stickyScrollOffset - _scrollOffset);
+      return;
     }
+    // Clamping alone keeps the pixel count, not the text: after a clear and
+    // reprint the buffer shrank and regrew, and the reader would land at the
+    // top instead of on the lines they were reading.
+    final target = _anchorPixels.clamp(0.0, _maxScrollExtent);
+    if (target != _scrollOffset) {
+      _offset.correctBy(target - _scrollOffset);
+    }
+  }
+
+  /// Where a view that follows the output scrolls to: the end. A terminal
+  /// sized by someone else can be taller than the view, with empty rows
+  /// below the cursor; the view scrolls only far enough to show the
+  /// cursor's row.
+  double get _stickyScrollOffset {
+    final cellHeight = _painter.cellSize.height;
+    final screenTop =
+        (_terminal.buffer.lines.length - _terminal.viewHeight) * cellHeight;
+    // The whole screen fits, or the view sizes the terminal.
+    if (_autoResize || screenTop >= _maxScrollExtent) return _maxScrollExtent;
+    final cursorBottom = (_terminal.buffer.absoluteCursorY + 1) * cellHeight;
+    return (cursorBottom - _viewportHeight).clamp(
+      max(screenTop, 0.0),
+      _maxScrollExtent,
+    );
   }
 
   /// Total height of the terminal in pixels. Includes scrollback buffer.
@@ -702,13 +849,35 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     final canvas = context.canvas;
     canvas.save();
     canvas.clipRect(offset & size);
-    _paint(context, offset);
+    canvas.translate(offset.dx, offset.dy);
+    canvas.drawPicture(_frame());
     canvas.restore();
     context.setWillChangeHint();
   }
 
-  void _paint(PaintingContext context, Offset offset) {
-    final canvas = context.canvas;
+  // Under synchronized output (mode 2026) the buffer holds a frame the
+  // program is still writing, and a paint asked for before the update began
+  // would show half of it. Every paint is kept, and until the update ends the
+  // last whole one is drawn again.
+  ({Picture picture, Size size, Terminal terminal})? _wholeFrame;
+
+  Picture _frame() {
+    final whole = _wholeFrame;
+    if (whole != null &&
+        _terminal.synchronizedUpdateMode &&
+        whole.size == size &&
+        identical(whole.terminal, _terminal)) {
+      return whole.picture;
+    }
+    final recorder = PictureRecorder();
+    _paint(Canvas(recorder), Offset.zero);
+    whole?.picture.dispose();
+    final picture = recorder.endRecording();
+    _wholeFrame = (picture: picture, size: size, terminal: _terminal);
+    return picture;
+  }
+
+  void _paint(Canvas canvas, Offset offset) {
     _updatePainterColorState();
 
     final backgroundOverride = _painter.backgroundColorOverride;
@@ -746,6 +915,27 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       charHeight,
     );
 
+    final extension = _paintExtension;
+    final frame = extension == null
+        ? null
+        : TerminalPaintContext(
+            canvas: canvas,
+            viewport: Rect.fromLTWH(
+              offset.dx + _padding.left,
+              offset.dy + _padding.top,
+              max(size.width - _padding.horizontal, 0),
+              _viewportHeight,
+            ),
+            firstRow: effectFirstLine,
+            endRow: effectLastLine + 1,
+            cellSize: _painter.cellSize,
+            terminal: _terminal,
+            controller: _controller,
+            paintOffset: offset,
+            bufferOffset: Offset(_padding.left, _lineOffset),
+          );
+    _paintExtensionCallback(extension?.beforeCellBackgrounds, frame);
+
     for (var i = effectFirstLine; i <= effectLastLine; i++) {
       _painter.paintLineBackgrounds(
         canvas,
@@ -756,6 +946,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         lines[i],
       );
     }
+
+    _paintExtensionCallback(extension?.beforeCellForegrounds, frame);
 
     if (_terminal.cursorLineHighlightMode &&
         _terminal.buffer.absoluteCursorY >= effectFirstLine &&
@@ -885,6 +1077,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       effectLastLine,
     );
 
+    _paintExtensionCallback(extension?.afterCellForegrounds, frame);
+
     if (shouldPaintCursor) {
       if (_isComposingText) {
         _paintComposingText(canvas, offset, cursorOffset);
@@ -902,6 +1096,22 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       }
     }
     canvas.restore();
+  }
+
+  void _paintExtensionCallback(
+    TerminalPaintCallback? callback,
+    TerminalPaintContext? frame,
+  ) {
+    if (callback == null || frame == null) return;
+    final canvas = frame.canvas;
+    final saveCount = canvas.getSaveCount();
+    canvas.save();
+    try {
+      canvas.clipRect(frame.viewport);
+      callback(frame);
+    } finally {
+      canvas.restoreToCount(saveCount);
+    }
   }
 
   void _updatePainterColorState() {

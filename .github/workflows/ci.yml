@@ -25,3 +25,6 @@ jobs:
       - name: Report upstream golden compatibility
         continue-on-error: true
         run: flutter test --tags platform-golden
+      - name: Run pure Dart core tests
+        working-directory: core
+        run: dart test

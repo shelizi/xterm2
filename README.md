@@ -19,7 +19,11 @@ under a new pub package name.
 
 **xterm2** is a fast and fully-featured terminal emulator for Flutter applications, with support for mobile and desktop platforms.
 
-> This package requires Flutter version >=3.19.0
+> This package requires Flutter version >=3.27.0.
+>
+> The terminal model also ships on its own as the pure-Dart
+> [`xterm2_core`](https://pub.dev/packages/xterm2_core) package, for use
+> without Flutter.
 
 ## Screenshots
 
@@ -101,6 +105,36 @@ terminal.write('Hello, world!');
 ```
 
 **Done!**
+
+## Custom painting
+
+Use `TerminalView.paintExtension` for application-owned graphics aligned with
+terminal cells. For example, draw a marker behind the first visible cell:
+
+```dart
+TerminalView(
+  terminal,
+  paintExtension: TerminalPaintExtension(
+    beforeCellForegrounds: (frame) {
+      frame.canvas.drawRect(
+        frame.cellOffset(0, frame.firstRow) & frame.cellSize,
+        Paint()..color = const Color(0x408080ff),
+      );
+    },
+  ),
+)
+```
+
+`beforeCellBackgrounds`, `beforeCellForegrounds` and `afterCellForegrounds`
+control paint order. Each callback has isolated canvas state and is clipped to
+`frame.viewport`; `cellOffset` uses buffer row coordinates and accounts for
+scrolling, padding and text scaling. The foreground callback runs before the
+selection/search overlays; the after callback can cover text and the focused
+block cursor. `cellForegroundFilter` optionally hides cell foregrounds,
+including selection/search recoloring, while keeping backgrounds and cursor
+geometry. Supply `repaint` with an application-owned `Listenable` to redraw
+without rebuilding the widget. Graphics decoding and protocol handling belong
+to the application. Omitting the extension preserves normal rendering.
 
 ## More examples
 

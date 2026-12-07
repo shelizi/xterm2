@@ -1,3 +1,89 @@
+## [5.6.0] - 2026-12-04
+
+* **Behavior change:** a finger's tap acts when it lifts: it clears the
+  selection or brings up the keyboard then, not as it lands, so a finger that
+  scrolls or holds does neither. A mouse still acts on the press.
+* Add `TerminalView.onLongPressStart`, called for a finger's long press
+  instead of selecting the word under it, such as to open a menu.
+* Add `TerminalStyle.boxDrawingWeight`, the width of a light box-drawing line
+  as a fraction of the font size, to draw `─`, `│` and their corners as thin
+  as the font's own strokes. Lines are rounded to whole device pixels, so
+  they're as thick wherever they fall and still join from cell to cell. Left
+  unset, they draw as before.
+* Add `TerminalStyle.measureCellSize`, the size of one cell in a style, to
+  tell how many columns and rows a view would hold at another font size.
+* In an app with several windows, text input goes to the window the terminal
+  is drawn in, and follows it to another, instead of the app's first window.
+* Let a closed terminal go. Flutter keeps the last text input client after
+  its connection closes, and that was the view's state, so a closed terminal
+  and its buffer stayed in memory until another field took input. Each
+  connection now gets its own small client, cut when the view loses focus or
+  is disposed. `CustomTextEditState` no longer implements `TextInputClient`.
+
+## [5.5.0] - 2026-11-20
+
+* **Behavior change:** `TerminalView` no longer answers OSC 52 clipboard
+  queries from the system clipboard. Any output may ask, a file shown with
+  `cat` included, and the answer goes back to the program. Set
+  `Terminal.onClipboardQuery` to answer them yourself. Clipboard writes still
+  work.
+* Type through the system's input method on desktop, so Korean, Japanese and
+  Chinese compose instead of sending each key's own character. Keys with
+  Control, Alt, Command or AltGr, and a held ASCII key's repeats, still go
+  through the key path. A composition is dropped when the view loses focus.
+* Add `TerminalView.paintExtension`, to paint below cell backgrounds, between
+  backgrounds and text, or above text, and to hide a cell's text.
+* Draw the last whole frame while a program is in a synchronized update (mode
+  2026), instead of half of the next one. Programs that redraw often under
+  it, such as Claude Code, no longer flicker.
+* Resize a view in the middle of a synchronized update without a layout error.
+* Open a hyperlink clicked with Command (macOS) or Control under mouse
+  tracking, instead of reporting the click. Any other click is still reported.
+* Report a trackpad scroll at the cell under the pointer, not at the last
+  click.
+* Compare `TerminalTheme`s by their colors, so a theme built anew on each
+  rebuild no longer reports a change of color scheme (mode 2031).
+* Parse Cyrillic, Greek, Latin letters with accents and box drawing about 14
+  times faster.
+* See `xterm2_core` 1.1.0 for the model's changes.
+
+## [5.4.0] - 2026-10-21
+
+* Move the terminal model (state machine, buffers, escape-sequence parsing and
+  input encoding) into the new pure-Dart `xterm2_core` package, so it can run
+  without Flutter, for example in a server that tracks terminal screens. The
+  `xterm2` API is unchanged: `package:xterm2/core.dart` and
+  `package:xterm2/xterm.dart` export the same types.
+* Require Dart 3.6 or newer (Flutter 3.27 or newer).
+* Add `Terminal.windowsPtyMode`: a row the Windows pseudo console pads with
+  blanks before moving to the next one wraps as a hard break, so selections no
+  longer join unrelated lines. Wraps caused by a wide character stay soft.
+* Keep the scrollback position when inline TUIs clear and reprint their
+  transcript.
+* Route wheel input by mode instead of cursor visibility: alternate-screen and
+  mouse-reporting applications receive wheel reports, also from a read-only
+  view, and everything else scrolls the buffer.
+* Follow the cursor in a view that does not size its terminal, instead of
+  showing the empty rows below it.
+* Add `dragOverridesMouseReporting` and `shiftOverridesMouseReporting` to
+  `TerminalView` to keep local selection while an application captures the
+  mouse.
+* Add `touchScrollLinesPerWheelEvent`, `mouseWheelSensitivity`, `cursorBlink`,
+  `onCopy` and `onPaste` to `TerminalView`, `TerminalStyle.fontWeight`, and
+  `clipboardTerminalShortcuts`.
+* Add `clipboardDecoder`, `allowITerm2ClipboardCapture` and
+  `allowKittyClipboard` to `Terminal` to control OSC 52, 1337 and 5522
+  clipboard writes.
+* Add `reflowWithHiddenCursor` and `preserveOrphanCombiningMarks` to
+  `Terminal`.
+* Report kitty key releases only when the application asks for event types,
+  and private-use keys only with report-all.
+* Keep the CSI u encoding of Shift+Enter when the application has not
+  negotiated it.
+* Release unused capacity of lines that scroll into history.
+* Reduce paragraph cache churn when rendering log output, and amortize
+  hyperlink pruning once the hyperlink table is full.
+
 ## [5.3.0] - 2026-07-28
 
 * Render bounded search matches with a distinct active result.
