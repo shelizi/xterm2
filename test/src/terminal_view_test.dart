@@ -1459,10 +1459,12 @@ void main() {
         await binding.idle();
         expect(output, <String>['pasted', 'v']);
 
+        // Desktop IMEs now retain the committed editing text. The next
+        // character extends that text instead of starting an empty buffer.
         binding.testTextInput.updateEditingValue(
           const TextEditingValue(
-            text: 'x',
-            selection: TextSelection.collapsed(offset: 1),
+            text: 'vx',
+            selection: TextSelection.collapsed(offset: 2),
           ),
         );
         await binding.idle();
@@ -2191,9 +2193,9 @@ void main() {
         // Lock, without passing their hardware modifier flags to onInsert.
         binding.testTextInput.enterText('A');
         await binding.idle();
-        binding.testTextInput.enterText('Z');
+        binding.testTextInput.enterText('AZ');
         await binding.idle();
-        binding.testTextInput.enterText('a');
+        binding.testTextInput.enterText('AZa');
         await binding.idle();
 
         expect(output, <String>['A', 'Z', 'a']);
@@ -2280,7 +2282,7 @@ void main() {
         // TextInput updates can arrive after the physical Shift key-up.
         binding.testTextInput.enterText('Z');
         await binding.idle();
-        binding.testTextInput.enterText('a');
+        binding.testTextInput.enterText('Za');
         await binding.idle();
 
         expect(output, <String>['\x1b[122;2u', '\x1b[97u']);

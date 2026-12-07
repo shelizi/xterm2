@@ -749,6 +749,9 @@ class TerminalViewState extends State<TerminalView> {
   }
 
   void _onComposing(String? text) {
+    if (!mounted || text == _composingText) {
+      return;
+    }
     setState(() => _composingText = text);
   }
 

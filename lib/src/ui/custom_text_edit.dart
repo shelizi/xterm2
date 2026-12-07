@@ -268,7 +268,11 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       if (_usesMacTextInputForKey(event)) {
         return KeyEventResult.skipRemainingHandlers;
       }
-      return widget.onKeyEvent(focusNode, event);
+      final result = widget.onKeyEvent(focusNode, event);
+      if (result == KeyEventResult.handled && _keepsEditingText) {
+        _resetEditingState();
+      }
+      return result;
     }
 
     // The IME owns every key while composition is open. Enter only selects a
@@ -387,6 +391,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   void _resetLocalInputState({bool notifyComposing = true}) {
     final wasComposing = !_currentEditingState.composing.isCollapsed;
     _currentEditingState = _initEditingState;
+    _sent = '';
     _clearMacShortcutTextEcho();
     _suppressEnterTimer?.cancel();
     _suppressEnterTimer = null;
@@ -415,6 +420,58 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
   late var _currentEditingState = _initEditingState.copyWith();
 
+  // Backport SoFluffyOS/xterm2 7ba5af0 and 6a6b8b1 (5.6.0):
+  // keep desktop IME text and track what actually reached the terminal.
+  // Clearing after every commit races an IME that starts the next syllable
+  // in the same key event. Preedit text must never count as already sent.
+  String _sent = '';
+  static const _maximumEditingLength = 4096;
+
+  bool get _keepsEditingText {
+    if (kIsWeb || widget.deleteDetection) {
+      return false;
+    }
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.macOS ||
+      TargetPlatform.windows ||
+      TargetPlatform.linux =>
+        true,
+      _ => false,
+    };
+  }
+
+  void _resetEditingState() {
+    _sent = '';
+    if (_currentEditingState.text == _initEditingState.text) {
+      return;
+    }
+    _currentEditingState = _initEditingState;
+    _connection?.setEditingState(_initEditingState);
+  }
+
+  // Upstream 6a6b8b1: compare committed content by rune, including IME
+  // rewrites of text that has already been committed.
+  void _sendCommitted(String committed) {
+    if (committed == _sent) {
+      return;
+    }
+    final sentRunes = _sent.runes.toList();
+    final committedRunes = committed.runes.toList();
+    var kept = 0;
+    while (kept < sentRunes.length &&
+        kept < committedRunes.length &&
+        sentRunes[kept] == committedRunes[kept]) {
+      kept++;
+    }
+    _sent = committed;
+    for (var removed = kept; removed < sentRunes.length; removed++) {
+      widget.onDelete();
+    }
+    if (kept < committedRunes.length) {
+      widget.onInsert(String.fromCharCodes(committedRunes.sublist(kept)));
+    }
+  }
+
   @override
   TextEditingValue? get currentTextEditingValue {
     return _currentEditingState;
@@ -434,6 +491,39 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       'edit text="${value.text}" sel=${value.selection.start}:${value.selection.end} composing=${value.composing.start}:${value.composing.end}',
     );
 
+    if (_keepsEditingText) {
+      final text = value.text;
+      final composing = value.composing;
+      final isComposing = composing.isValid && !composing.isCollapsed;
+      final committedEnd = isComposing ? composing.start : text.length;
+      final initLength = _initEditingState.text.length;
+      final committed = committedEnd < initLength
+          ? ''
+          : text.substring(initLength, committedEnd);
+
+      // Preserve Alera's existing macOS native paste echo guard. A discarded
+      // shortcut echo is not committed terminal text and must not become a
+      // prefix (or a later Backspace) in the upstream tracking model.
+      if (isComposing || wasComposing) {
+        _clearMacShortcutTextEcho();
+      } else if (_sent.isEmpty && _consumeMacShortcutTextEcho(committed)) {
+        _resetEditingState();
+        return;
+      }
+
+      _sendCommitted(committed);
+      widget.onComposing(isComposing ? composing.textInside(text) : null);
+      if (!isComposing && text.length > _maximumEditingLength) {
+        _resetEditingState();
+      }
+      if (wasComposing &&
+          !isComposing &&
+          defaultTargetPlatform == TargetPlatform.windows) {
+        _armEnterReplayGuard();
+      }
+      return;
+    }
+
     // Get input after composing is done
     if (!_currentEditingState.composing.isCollapsed) {
       final text = _currentEditingState.text;
@@ -452,7 +542,8 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     final newText = _currentEditingState.text;
     if (newText.length < _initEditingState.text.length) {
       widget.onDelete();
-    } else if (newText != previousText &&
+    } else if (!wasComposing &&
+        newText != previousText &&
         previousText.length >= _initEditingState.text.length &&
         newText.startsWith(previousText)) {
       // The platform still holds text we already consumed because the reset
@@ -504,6 +595,9 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       }
     }
     widget.onAction(action);
+    if (_keepsEditingText) {
+      _resetEditingState();
+    }
   }
 
   void _armEnterReplayGuard() {

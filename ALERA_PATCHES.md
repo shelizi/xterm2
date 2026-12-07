@@ -38,6 +38,8 @@ Legacy isolated combining marks are retained through `preserveOrphanCombiningMar
 
 ## Integration controls
 
+- Desktop IME committed-text tracking is backported from SoFluffyOS/xterm2 `7ba5af0` and `6a6b8b1` (upstream 5.6.0). The desktop input buffer stays intact across commits; only committed content is sent, and the buffer is cleared on handled keys/actions or at the upstream length limit. Keep Alera's view ownership, Windows Enter replay guard, macOS paste echo guard and existing mobile input behavior. This is a targeted source backport, not a full 5.6/Core package migration. The direct merge requires resolving Core/package/renderer conflicts. Regression tests cover extended preedit, consecutive Korean syllables, committed text rewrites, focus changes and shortcut compatibility.
+
 - `TerminalView.onPaste` and `onCopy` keep the embedding application's clipboard and image-paste policy. `mouseWheelSensitivity`, `TerminalStyle.fontWeight` and nullable `cursorBlink` preserve configurable presentation and interaction.
 - `shiftOverridesMouseReporting: true` keeps Shift available for local selection even when the terminal application requests Shift capture.
 - `clipboardTerminalShortcuts` retains the original clipboard/select-all bindings without enabling xterm2's navigation shortcuts.

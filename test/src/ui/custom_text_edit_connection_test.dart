@@ -6,6 +6,138 @@ import 'package:xterm2/src/ui/custom_text_edit.dart';
 import 'package:xterm2/xterm.dart';
 
 void main() {
+  // Regression scenarios from upstream 7ba5af0 and 6a6b8b1, also run on
+  // Windows because the Classic desktop currently uses the older UI fork.
+  testWidgets(
+      'desktop IME preserves consecutive syllables and committed prefix',
+      (tester) async {
+    final focus = FocusNode();
+    final output = <String>[];
+    final terminal = Terminal(onOutput: output.add);
+    try {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: TerminalView(terminal, autofocus: true, focusNode: focus),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final state =
+          tester.state<CustomTextEditState>(find.byType(CustomTextEdit));
+      tester.testTextInput.log.clear();
+      TextEditingValue platform(String text, {int composing = 0}) =>
+          TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+            composing: composing == 0
+                ? TextRange.empty
+                : TextRange(start: text.length - composing, end: text.length),
+          );
+      for (final value in [
+        platform('ㅎ', composing: 1),
+        platform('하', composing: 1),
+        platform('한', composing: 1),
+      ]) {
+        tester.testTextInput.updateEditingValue(value);
+        await tester.pump();
+        expect(output, isEmpty);
+      }
+      tester.testTextInput.updateEditingValue(platform('한ㄱ', composing: 1));
+      await tester.pump();
+      expect(output.join(), '한');
+      for (final value in [
+        platform('한그', composing: 1),
+        platform('한글', composing: 1),
+        platform('한글'),
+        platform('한글 '),
+        platform('한글 '),
+      ]) {
+        tester.testTextInput.updateEditingValue(value);
+        await tester.pump();
+      }
+      expect(output.join(), '한글 ');
+      expect(state.currentTextEditingValue!.text, '한글 ');
+      expect(tester.testTextInput.log.where(
+        (call) => call.method == 'TextInput.setEditingState',
+      ), isEmpty, reason: 'Desktop IME updates must not clear native text');
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(output.join(), '한글 \r');
+      expect(state.currentTextEditingValue!.text, '');
+      expect(tester.testTextInput.editingState?['text'], '');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      focus.dispose();
+    }
+  },
+      variant: TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.macOS,
+        TargetPlatform.linux,
+      }));
+
+  testWidgets('desktop IME rewrites committed content without duplicating it',
+      (tester) async {
+    final focus = FocusNode();
+    final output = <String>[];
+    try {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: TerminalView(
+          Terminal(onOutput: output.add),
+          autofocus: true,
+          focusNode: focus,
+        )),
+      ));
+      await tester.pumpAndSettle();
+      tester.testTextInput.enterText('ab');
+      await tester.pump();
+      tester.testTextInput.enterText('ac');
+      await tester.pump();
+      expect(output, ['ab', '\x7f', 'c']);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      focus.dispose();
+    }
+  },
+      variant: TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.macOS,
+        TargetPlatform.linux,
+      }));
+
+  testWidgets('IME commit extending preedit preserves the first character',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final focus = FocusNode();
+    final output = <String>[];
+    final terminal = Terminal(
+      platform: TerminalTargetPlatform.windows,
+      onOutput: output.add,
+    );
+    try {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: TerminalView(terminal, autofocus: true, focusNode: focus),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await _compose(tester, '你');
+      expect(output, isEmpty);
+      tester.testTextInput.updateEditingValue(const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+      ));
+      await tester.pump();
+      expect(output.join(), '你好');
+      await tester.pump(const Duration(milliseconds: 60));
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      focus.dispose();
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
   testWidgets('cancelled IME does not swallow English after focus returns',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
