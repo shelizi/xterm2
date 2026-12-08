@@ -2999,6 +2999,7 @@ class Terminal
   @override
   void setSynchronizedUpdateMode(bool enabled) {
     _synchronizedUpdateTimer?.cancel();
+    _synchronizedUpdateTimer = null;
     _synchronizedUpdateMode = enabled;
     if (!enabled) return;
 
