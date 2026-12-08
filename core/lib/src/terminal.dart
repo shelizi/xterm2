@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' show max, min;
+import 'dart:typed_data';
 
 import 'package:xterm2_core/src/base/observable.dart';
 import 'package:xterm2_core/src/core/buffer/buffer.dart';
@@ -27,6 +28,8 @@ import 'package:xterm2_core/src/utils/ascii.dart';
 import 'package:xterm2_core/src/utils/circular_buffer.dart';
 import 'package:xterm2_core/src/utils/input_trace.dart'
     if (dart.library.io) 'package:xterm2_core/src/utils/input_trace_io.dart';
+
+part 'terminal_checkpoint.dart';
 
 enum _ProtectionMode { off, iso, dec }
 

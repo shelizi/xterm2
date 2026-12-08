@@ -65,6 +65,74 @@ class Buffer {
 
   final charset = Charset();
 
+  /// Capture exact cursor state, including pending wrap and DECSC. Public
+  /// setCursor clamps pending wrap and applies origin mode, so it cannot
+  /// reconstruct this state by itself.
+  List<Object?> exportCheckpointState() => [
+        _cursorX,
+        _cursorY,
+        _marginTop,
+        _marginBottom,
+        _marginLeft,
+        _marginRight,
+        _savedCursorX,
+        _savedCursorY,
+        _savedPendingWrap,
+        _savedOriginMode,
+        [
+          _savedCursorStyle.foreground,
+          _savedCursorStyle.background,
+          _savedCursorStyle.underlineColor,
+          _savedCursorStyle.attrs,
+          _savedCursorStyle.hyperlinkId,
+          _savedCursorStyle.semanticAttrs,
+        ],
+        charset.exportCheckpoint(),
+      ];
+
+  void restoreCheckpointState(List<Object?> state) {
+    int bounded(Object? value, int max) {
+      if (value is! int || value < 0 || value > max) {
+        throw const FormatException('Invalid buffer checkpoint integer');
+      }
+      return value;
+    }
+
+    if (state.length != 12 ||
+        state[8] is! bool ||
+        state[9] is! bool ||
+        state[10] is! List ||
+        state[11] is! List) {
+      throw const FormatException('Invalid buffer checkpoint state');
+    }
+    final style = state[10] as List;
+    if (style.length != 6 || style[4] != 0 || style[5] != 0) {
+      throw const FormatException('Unsupported saved cursor state');
+    }
+    _cursorX = bounded(state[0], viewWidth);
+    _cursorY = bounded(state[1], viewHeight - 1);
+    _marginTop = bounded(state[2], viewHeight - 1);
+    _marginBottom = bounded(state[3], viewHeight - 1);
+    _marginLeft = bounded(state[4], viewWidth - 1);
+    _marginRight = bounded(state[5], viewWidth - 1);
+    // A saved cursor may predate a resize; restoreCursor itself clamps it.
+    _savedCursorX = bounded(state[6], 4096);
+    _savedCursorY = bounded(state[7], 4096);
+    if (_marginTop > _marginBottom || _marginLeft > _marginRight) {
+      throw const FormatException('Invalid checkpoint margins');
+    }
+    _savedPendingWrap = state[8] as bool;
+    _savedOriginMode = state[9] as bool;
+    _savedCursorStyle
+      ..foreground = bounded(style[0], 0xffffffff)
+      ..background = bounded(style[1], 0xffffffff)
+      ..underlineColor = bounded(style[2], 0xffffffff)
+      ..attrs = bounded(style[3], 0xffff)
+      ..hyperlinkId = 0
+      ..semanticAttrs = 0;
+    charset.restoreCheckpoint((state[11] as List).cast<Object?>());
+  }
+
   /// Width of the viewport in columns. Also the index of the last column.
   int get viewWidth => terminal.viewWidth;
 

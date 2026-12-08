@@ -7,6 +7,26 @@ class TabStops {
 
   var _useDefaultForNewColumns = true;
 
+  List<Object?> exportCheckpoint() => [
+        _useDefaultForNewColumns,
+        List<bool>.of(_stops),
+      ];
+
+  void restoreCheckpoint(List<Object?> state) {
+    if (state.length != 2 ||
+        state[0] is! bool ||
+        state[1] is! List ||
+        (state[1] as List).length > 4096 ||
+        (state[1] as List).length < _initialColumns ||
+        (state[1] as List).any((value) => value is! bool)) {
+      throw const FormatException('Invalid tab stops');
+    }
+    _useDefaultForNewColumns = state[0] as bool;
+    _stops
+      ..clear()
+      ..addAll((state[1] as List).cast<bool>());
+  }
+
   TabStops() {
     _initialize();
   }

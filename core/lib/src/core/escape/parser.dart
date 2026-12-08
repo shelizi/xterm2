@@ -57,6 +57,16 @@ class EscapeParser {
 
   int? _pendingHighSurrogate;
 
+  /// A portable checkpoint may omit parser scratch state only at ground.
+  bool get isCheckpointBoundary =>
+      _queue.isEmpty &&
+      _pendingHighSurrogate == null &&
+      !_pendingEscape &&
+      !_discardingCsi &&
+      !_discardingOsc &&
+      !_discardingStringControl &&
+      !_collectingDcs;
+
   /// Start of sequence or character being processed. Useful for debugging.
   var tokenBegin = 0;
 

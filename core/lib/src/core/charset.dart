@@ -17,6 +17,58 @@ class Charset {
 
   var _cached = asciiTranslator;
 
+  /// Internal portable checkpoint; only the three supported translators
+  /// are serializable, never closures or executable code.
+  List<Object?> exportCheckpoint() => [
+        _currentIndex,
+        _singleShiftIndex,
+        _savedIndex,
+        _encodeMap(_charsetMap),
+        _encodeMap(_savedCharsetMap),
+      ];
+
+  static List<int> _encodeMap(Map<int, CharsetTranslator> map) => [
+        for (final entry in map.entries) ...[
+          entry.key,
+          _charsets.entries
+              .firstWhere((known) => identical(known.value, entry.value))
+              .key,
+        ],
+      ];
+
+  void restoreCheckpoint(List<Object?> state) {
+    int index(Object? value) {
+      if (value is! int || value < 0 || value > 3) {
+        throw const FormatException('Invalid charset index');
+      }
+      return value;
+    }
+
+    Map<int, CharsetTranslator> decode(Object? data) {
+      if (data is! List || data.length > 8 || data.length.isOdd) {
+        throw const FormatException('Invalid charset map');
+      }
+      final result = <int, CharsetTranslator>{};
+      for (var i = 0; i < data.length; i += 2) {
+        final key = index(data[i]);
+        final translator = _charsets[data[i + 1]];
+        if (translator == null || result.containsKey(key)) {
+          throw const FormatException('Invalid charset translator');
+        }
+        result[key] = translator;
+      }
+      return result;
+    }
+
+    if (state.length != 5) throw const FormatException('Invalid charset state');
+    _currentIndex = index(state[0]);
+    _singleShiftIndex = state[1] == null ? null : index(state[1]);
+    _savedIndex = index(state[2]);
+    _charsetMap = decode(state[3]);
+    _savedCharsetMap = decode(state[4]);
+    _updateCache();
+  }
+
   bool get isAscii =>
       identical(_cached, asciiTranslator) && _singleShiftIndex == null;
 
